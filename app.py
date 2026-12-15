@@ -284,7 +284,7 @@ with tab_compare:
         height=100,
     )
 
-    if st.button("Bandingkan Kedua Model", type="primary"):
+    if st.button("Bandingkan", type="primary"):
         if not contoh_teks.strip():
             st.warning("Silakan masukkan teks ulasan terlebih dahulu.")
         else:
