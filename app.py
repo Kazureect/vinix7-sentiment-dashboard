@@ -10,24 +10,27 @@ import pandas as pd
 import scipy.sparse as sp
 import seaborn as sns
 import streamlit as st
+import torch
 from Sastrawi.Stemmer.StemmerFactory import StemmerFactory
 from google import genai
+from google.genai import types
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
 from wordcloud import WordCloud
 
 # ==========================================
-# 1. KONFIGURASI HALAMAN DAN API KEY
+# 1. KONFIGURASI HALAMAN & API KEY
 # ==========================================
 st.set_page_config(
-    page_title="Vinix7 Sentiment Dashboard",
+    page_title="Dashboard Analisis Sentimen Produk Digital",
     page_icon="📊",
-    layout="wide"
+    layout="wide",
 )
 
-st.title("Dashboard Analisis Sentimen Ulasan Pengguna")
-st.write("Unggah data ulasan terbaru untuk memantau performa produk digital perusahaan.")
-st.markdown(
-    "Bisa gunakan [Dataset Contoh](https://drive.google.com/drive/folders/1m0HO-eF6Ie6RG3OvEZFKJQobYBYCfueG?usp=sharing) untuk mencoba dashboard."
-)
+st.title("Dashboard Analisis Sentimen Ulasan Produk Digital")
+st.write("Bandingkan performa klasifikasi **SVM (LinearSVC)** dan **IndoBERT**, serta ringkas keluhan pengguna secara otomatis.")
+
+HF_MODEL_ID = "Kazuree/indobert-sentiment-produk-digital"
+ID2LABEL = {0: "Positif", 1: "Netral", 2: "Negatif"}
 
 # Inisialisasi Gemini Client menggunakan Streamlit Secrets
 gemini_client = None
@@ -35,12 +38,13 @@ try:
     if "GEMINI_API_KEY" in st.secrets and st.secrets["GEMINI_API_KEY"]:
         gemini_client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
     else:
-        st.sidebar.warning("API Key Gemini belum dikonfigurasi di Streamlit Secrets.")
+        st.sidebar.warning("GEMINI_API_KEY belum diatur di Streamlit Secrets.")
 except Exception:
-    st.sidebar.warning("API Key Gemini belum dikonfigurasi di Streamlit Secrets.")
+    st.sidebar.warning("GEMINI_API_KEY belum diatur di Streamlit Secrets.")
+
 
 # ==========================================
-# 2. VALIDASI ASET & CACHING MODEL / NLP
+# 2. VALIDASI ASET & CACHING MODEL (SVM + INDOBERT)
 # ==========================================
 REQUIRED_FILES = [
     "svm_sentiment_model.pkl",
@@ -53,43 +57,44 @@ missing_files = [f for f in REQUIRED_FILES if not os.path.exists(f)]
 if missing_files:
     st.error(
         f"File berikut tidak ditemukan di repositori: **{', '.join(missing_files)}**. "
-        "Pastikan semua file model dan kamus berada di folder utama (root) GitHub."
+        "Pastikan semua file model dan kamus berada di folder utama GitHub."
     )
     st.stop()
 
 
 @st.cache_resource
-def load_models():
-    model = joblib.load("svm_sentiment_model.pkl")
+def load_svm_models():
+    svm_model = joblib.load("svm_sentiment_model.pkl")
     tfidf = joblib.load("tfidf_vectorizer_dashboard.pkl")
 
     known_root_words = set()
     if hasattr(tfidf, "transformer_list"):
         for name, trans in tfidf.transformer_list:
-            # Compatibility shim jika dijalankan pada scikit-learn < 1.6
             if hasattr(trans, "_tfidf") and not hasattr(trans._tfidf, "_idf_diag"):
                 idf = trans._tfidf.__dict__.get("idf_")
                 if idf is not None:
                     trans._tfidf._idf_diag = sp.diags(
-                        idf,
-                        offsets=0,
-                        shape=(len(idf), len(idf)),
-                        format="csr",
-                        dtype=idf.dtype,
+                        idf, offsets=0, shape=(len(idf), len(idf)), format="csr", dtype=idf.dtype
                     )
-            # Ekstrak 6.498 kata dasar unik dari kosakata word_tfidf
             if name == "word_tfidf" and hasattr(trans, "vocabulary_"):
-                known_root_words = {
-                    term for term in trans.vocabulary_.keys() if " " not in term
-                }
+                known_root_words = {term for term in trans.vocabulary_.keys() if " " not in term}
 
-    return model, tfidf, known_root_words
+    return svm_model, tfidf, known_root_words
+
+
+@st.cache_resource(show_spinner="Memuat model IndoBERT dari Hugging Face...")
+def load_indobert_model():
+    tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
+    bert_model = AutoModelForSequenceClassification.from_pretrained(
+        HF_MODEL_ID, low_cpu_mem_usage=True
+    )
+    bert_model.eval()
+    return tokenizer, bert_model
 
 
 @st.cache_resource
 def setup_nlp():
-    factory = StemmerFactory()
-    stemmer = factory.create_stemmer()
+    stemmer = StemmerFactory().create_stemmer()
 
     df_slang = pd.read_csv("colloquial-indonesian-lexicon.csv").dropna(subset=["slang", "formal"])
     slang_dict = dict(
@@ -99,9 +104,7 @@ def setup_nlp():
         )
     )
 
-    # Kamus slang lintas domain (100% sinkron dengan Tahap 2 training)
     general_digital_slang = {
-        # Umum dan Teknis Aplikasi
         "apk": "aplikasi", "app": "aplikasi", "apps": "aplikasi",
         "gbs": "tidak bisa", "gabisa": "tidak bisa", "gakbisa": "tidak bisa",
         "lemot": "lambat", "lelet": "lambat", "lola": "lambat",
@@ -110,16 +113,10 @@ def setup_nlp():
         "lag": "lambat", "ngelag": "lambat", "ngelagg": "lambat",
         "min": "admin", "dev": "pengembang", "up": "perbarui", "update": "perbarui",
         "mantul": "mantap betul", "rekomen": "rekomendasi", "worth": "layak",
-
-        # Komunikasi (WhatsApp)
         "vc": "panggilan video", "tc": "tes kontak", "sw": "status", "wa": "whatsapp",
-
-        # Fintech & E-Commerce (DANA, Tokopedia, Gojek)
         "tf": "transfer", "trf": "transfer", "cs": "layanan pelanggan",
         "ongkir": "ongkos kirim", "co": "checkout", "verif": "verifikasi",
         "topup": "isi saldo", "acc": "setuju", "cancel": "batal",
-
-        # Media Sosial dan Video Pendek (TikTok)
         "tt": "tiktok", "vt": "video tiktok", "vid": "video", "vidio": "video",
         "fyp": "rekomendasi", "komen": "komentar", "koment": "komentar",
         "dm": "pesan", "uplod": "unggah", "upload": "unggah", "post": "unggah",
@@ -131,65 +128,40 @@ def setup_nlp():
     df_stop = pd.read_csv("stopwordbahasa.csv", header=None)
     stopwords_raw = set(df_stop[0].astype(str).str.strip().str.lower().tolist())
 
-    # Pertahankan seluruh kata negasi (100% sinkron dengan Tahap 2 training)
     kata_negasi = {
         "tidak", "bukan", "jangan", "kurang", "belum", "enggak",
         "ga", "gak", "gk", "nggak", "ngga", "tdk", "tak", "kagak", "tanpa"
     }
     stop_words = stopwords_raw - kata_negasi
-
-    # Stopwords khusus visualisasi agar kata terlalu umum tidak mendominasi grafik
     stopwords_visual = stopwords_raw | kata_negasi | {
         "aplikasi", "app", "apk", "nya", "sih", "ya", "dong", "aja", "saja",
         "yg", "yang", "dan", "di", "ke", "dari", "ini", "itu", "untuk"
     }
 
-    # Regex pembersihan (100% sinkron dengan Tahap 2 & 3 training)
-    url_pattern = re.compile(r"http\S+|www\.\S+")
-    mention_pattern = re.compile(r"@\w+|#\w+")
-    clean_pattern = re.compile(r"[^a-zA-Z\s]")
-    repeat_char_pattern = re.compile(r"(.)\1{2,}")
-
-    return (
-        stemmer,
-        slang_dict,
-        stop_words,
-        stopwords_visual,
-        url_pattern,
-        mention_pattern,
-        clean_pattern,
-        repeat_char_pattern,
-    )
+    patterns = {
+        "url": re.compile(r"http\S+|www\.\S+"),
+        "mention": re.compile(r"@\w+|#\w+"),
+        "clean": re.compile(r"[^a-zA-Z\s]"),
+        "repeat": re.compile(r"(.)\1{2,}"),
+    }
+    return stemmer, slang_dict, stop_words, stopwords_visual, patterns
 
 
 @st.cache_resource
 def get_stem_cache():
-    # Muat kamus pre-computed stem_dict.pkl jika tersedia di repositori
-    if os.path.exists("stem_dict.pkl"):
-        return dict(joblib.load("stem_dict.pkl"))
-    return {}
+    return dict(joblib.load("stem_dict.pkl")) if os.path.exists("stem_dict.pkl") else {}
 
 
-model, tfidf, known_root_words = load_models()
-(
-    stemmer,
-    slang_dict,
-    stop_words,
-    stopwords_visual,
-    url_pattern,
-    mention_pattern,
-    clean_pattern,
-    repeat_char_pattern,
-) = setup_nlp()
+svm_model, tfidf, known_root_words = load_svm_models()
+stemmer, slang_dict, stop_words, stopwords_visual, patterns = setup_nlp()
 stem_cache = get_stem_cache()
 HAS_PRECOMPUTED_STEM = os.path.exists("stem_dict.pkl")
 
 
 # ==========================================
-# 3. FUNGSI PREPROCESSING & PEMBACAAN CSV
+# 3. FUNGSI PREPROCESSING & PREDIKSI (SVM & INDOBERT)
 # ==========================================
 def read_uploaded_csv(file_obj):
-    """Membaca file CSV dengan fallback encoding dan separator otomatis."""
     for enc in ("utf-8", "utf-8-sig", "latin-1"):
         try:
             file_obj.seek(0)
@@ -207,432 +179,415 @@ def read_uploaded_csv(file_obj):
 
 
 def normalize_text_tokens(text):
-    """
-    Membersihkan teks dan melakukan normalisasi slang per token
-    (100% sinkron dengan dual_pipeline_processing di Tahap 3).
-    """
     if pd.isna(text) or str(text).strip() == "":
         return [], []
 
     text = str(text).lower()
-    text = url_pattern.sub(" ", text)
-    text = mention_pattern.sub(" ", text)
-    text = repeat_char_pattern.sub(r"\1", text)
-    text = clean_pattern.sub(" ", text)
+    text = patterns["url"].sub(" ", text)
+    text = patterns["mention"].sub(" ", text)
+    text = patterns["repeat"].sub(r"\1", text)
+    text = patterns["clean"].sub(" ", text)
     text = re.sub(r"\s+", " ", text).strip()
 
-    tokens_summarization = []
-    tokens_cls_raw = []
-
+    tokens_sum, tokens_cls = [], []
     for word in text.split():
         word_normal = slang_dict.get(word, word)
-        tokens_summarization.append(word_normal)
+        tokens_sum.append(word_normal)
         for sub_word in word_normal.split():
             if len(sub_word) > 1 and sub_word not in stop_words:
-                tokens_cls_raw.append(sub_word)
+                tokens_cls.append(sub_word)
 
-    return tokens_cls_raw, tokens_summarization
+    return tokens_cls, tokens_sum
 
 
 def preprocess_batch_fast(raw_texts):
-    """
-    Preprocessing jalur ganda berkecepatan tinggi:
-    - Menggunakan stem_dict.pkl (O(1) lookup) + known_root_words dari vectorizer.
-    - Jika stem_dict.pkl tersedia, 100% kata (min_freq=1) tetap di-stemming tanpa kompromi akurasi.
-    """
+    """Preprocessing jalur klasik untuk SVM, WordCloud, dan Summarization."""
     parsed_docs = [normalize_text_tokens(t) for t in raw_texts]
-
-    token_counts = Counter(
-        sub_word
-        for cls_tokens, _ in parsed_docs
-        for sub_word in cls_tokens
-    )
-
+    token_counts = Counter(w for cls_tok, _ in parsed_docs for w in cls_tok)
     min_freq = 1 if (HAS_PRECOMPUTED_STEM or len(raw_texts) < 2000) else 3
 
-    words_to_stem = [
-        word
-        for word, freq in token_counts.items()
-        if freq >= min_freq
-        and len(word) <= 25
-        and word not in known_root_words
-        and word not in stem_cache
-    ]
+    for word, freq in token_counts.items():
+        if freq >= min_freq and len(word) <= 25 and word not in known_root_words and word not in stem_cache:
+            stem_cache[word] = stemmer.stem(word)
 
-    for word in words_to_stem:
-        stem_cache[word] = stemmer.stem(word)
+    teks_cls, teks_sum = [], []
+    for cls_tok, sum_tok in parsed_docs:
+        stemmed = [w if w in known_root_words else stem_cache.get(w, w) for w in cls_tok]
+        teks_cls.append(" ".join(stemmed))
+        teks_sum.append(" ".join(sum_tok))
 
-    teks_klasifikasi = []
-    teks_summarization = []
+    return teks_cls, teks_sum
 
-    for cls_tokens, sum_tokens in parsed_docs:
-        stemmed_tokens = [
-            word if word in known_root_words else stem_cache.get(word, word)
-            for word in cls_tokens
-        ]
-        teks_klasifikasi.append(" ".join(stemmed_tokens))
-        teks_summarization.append(" ".join(sum_tokens))
 
-    return teks_klasifikasi, teks_summarization
+def clean_for_indobert(text):
+    """Pembersihan ringan untuk IndoBERT (tanpa stemming & tanpa hapus stopword)."""
+    text = str(text).lower()
+    text = re.sub(r"http\S+|www\.\S+|@\w+|#\w+", " ", text)
+    text = re.sub(r"[^\w\s.,!?\'\"-]", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def predict_indobert_batch(texts, batch_size=32, show_progress=True):
+    """Prediksi batch IndoBERT dengan progress bar agar ringan di CPU."""
+    tokenizer, bert_model = load_indobert_model()
+    preds, confs = [], []
+    total = len(texts)
+    progress_bar = st.progress(0, text="Memproses prediksi IndoBERT...") if show_progress else None
+
+    for i in range(0, total, batch_size):
+        batch = texts[i : i + batch_size]
+        inputs = tokenizer(batch, return_tensors="pt", padding=True, truncation=True, max_length=160)
+        with torch.no_grad():
+            logits = bert_model(**inputs).logits
+            probs = torch.softmax(logits, dim=-1)
+            batch_conf, batch_idx = torch.max(probs, dim=-1)
+
+        preds.extend([ID2LABEL[int(idx)] for idx in batch_idx])
+        confs.extend([float(c) for c in batch_conf])
+
+        if progress_bar:
+            progress_bar.progress(min((i + batch_size) / total, 1.0))
+
+    if progress_bar:
+        progress_bar.empty()
+    return preds, confs
 
 
 def detect_default_columns(columns):
-    """Mendeteksi indeks kolom ulasan dan kolom tanggal secara otomatis jika tersedia."""
     cols_lower = [c.lower() for c in columns]
-
-    text_candidates = ["content", "review", "ulasan", "komentar", "text", "teks", "comment"]
-    default_text_idx = 0
-    for cand in text_candidates:
-        for idx, col_l in enumerate(cols_lower):
-            if cand in col_l:
-                default_text_idx = idx
-                break
-        else:
-            continue
-        break
-
-    date_candidates = ["at", "date", "tanggal", "time", "waktu", "created"]
-    default_date_idx = 0  # 0 adalah '-- Tidak Ada / Lewati --'
-    for cand in date_candidates:
-        for idx, col_l in enumerate(cols_lower):
-            if cand == col_l or cand in col_l:
-                default_date_idx = idx + 1
-                break
-        else:
-            continue
-        break
-
-    return default_text_idx, default_date_idx
+    text_idx = next(
+        (i for cand in ["content", "review", "ulasan", "komentar", "text", "teks", "comment"]
+         for i, c in enumerate(cols_lower) if cand in c),
+        0,
+    )
+    date_idx = next(
+        (i + 1 for cand in ["at", "date", "tanggal", "time", "waktu", "created"]
+         for i, c in enumerate(cols_lower) if cand == c or cand in c),
+        0,
+    )
+    return text_idx, date_idx
 
 
 # ==========================================
-# 4. ANTARMUKA UPLOAD DATA DAN PRATINJAU
+# 4. NAVIGASI TAB: ANALISIS CSV & PERBANDINGAN LANGSUNG
 # ==========================================
-uploaded_file = st.file_uploader("Unggah file CSV Ulasan", type=["csv"])
+tab_csv, tab_compare = st.tabs(["📂 Analisis File CSV", "⚡ Uji Kalimat & Bandingkan Model"])
 
-if uploaded_file is not None:
-    df = read_uploaded_csv(uploaded_file)
-    st.success(f"File berhasil diunggah! Total data: **{len(df):,}** baris.")
+# --- TAB 2: UJI TEKS TUNGGAL (SVM vs INDOBERT) ---
+with tab_compare:
+    st.subheader("Perbandingan Prediksi Real-Time: SVM vs. IndoBERT")
+    st.caption("Uji kalimat bernuansa negasi, konteks, atau sarkasme untuk melihat perbedaan kedua model secara langsung.")
 
-    st.markdown("**Pratinjau Data (5 Baris Pertama):**")
-    st.dataframe(df.head(), use_container_width=True)
-    st.divider()
+    contoh_teks = st.text_area(
+        "Masukkan teks ulasan pengguna:",
+        value="Aplikasinya sih bagus tampilannya, tapi pas mau transfer saldo malah error terus dan akun keblokir.",
+        height=100,
+    )
 
-    default_text_idx, default_date_idx = detect_default_columns(df.columns)
-
-    col_pilih1, col_pilih2 = st.columns(2)
-    with col_pilih1:
-        kolom_teks = st.selectbox(
-            "Pilih kolom yang berisi teks ulasan (Wajib):",
-            df.columns,
-            index=default_text_idx,
-        )
-    with col_pilih2:
-        opsi_tanggal = ["-- Tidak Ada / Lewati --"] + list(df.columns)
-        kolom_tanggal = st.selectbox(
-            "Pilih kolom tanggal untuk Time Series (Opsional):",
-            opsi_tanggal,
-            index=default_date_idx,
-        )
-
-    if st.button("Mulai Analisis", type="primary"):
-        with st.spinner("Sedang memproses seluruh teks dan memprediksi sentimen..."):
-            start_time = time.perf_counter()
-            df_proc = df.copy()
-            raw_series = df_proc[kolom_teks].fillna("").astype(str)
-
-            unique_texts = raw_series.unique().tolist()
-            u_cls, u_sum = preprocess_batch_fast(unique_texts)
-
-            map_cls = dict(zip(unique_texts, u_cls))
-            map_sum = dict(zip(unique_texts, u_sum))
-
-            valid_unique = [
-                (txt, cls) for txt, cls in zip(unique_texts, u_cls) if cls.strip() != ""
-            ]
-
-            if not valid_unique:
-                st.warning(
-                    "Tidak ditemukan teks ulasan yang valid setelah pembersihan. "
-                    "Pastikan Anda memilih kolom teks ulasan yang benar."
-                )
-                st.session_state.pop("hasil_analisis", None)
+    if st.button("Bandingkan Kedua Model", type="primary"):
+        if not contoh_teks.strip():
+            st.warning("Silakan masukkan teks ulasan terlebih dahulu.")
+        else:
+            # 1. Prediksi SVM
+            t0_svm = time.perf_counter()
+            cls_single, _ = preprocess_batch_fast([contoh_teks])
+            if cls_single[0].strip() == "":
+                pred_svm = "Tidak Terdeteksi (Kosong)"
             else:
-                u_valid_raw, u_valid_cls = zip(*valid_unique)
-                X_vektor = tfidf.transform(list(u_valid_cls))
-                u_preds = model.predict(X_vektor)
-                map_pred = dict(zip(u_valid_raw, u_preds))
+                pred_svm = svm_model.predict(tfidf.transform(cls_single))[0]
+            ms_svm = (time.perf_counter() - t0_svm) * 1000
 
-                df_proc["teks_klasifikasi"] = raw_series.map(map_cls)
-                df_proc["teks_summarization"] = raw_series.map(map_sum)
-                df_proc["Prediksi_Sentimen"] = raw_series.map(map_pred)
+            # 2. Prediksi IndoBERT
+            t0_bert = time.perf_counter()
+            bert_clean = clean_for_indobert(contoh_teks)
+            preds_b, confs_b = predict_indobert_batch([bert_clean], batch_size=1, show_progress=False)
+            pred_bert, conf_bert = preds_b[0], confs_b[0] * 100
+            ms_bert = (time.perf_counter() - t0_bert) * 1000
 
-                df_valid = df_proc[df_proc["Prediksi_Sentimen"].notna()].copy()
-                elapsed_sec = time.perf_counter() - start_time
+            c1, c2 = st.columns(2)
+            with c1:
+                st.markdown("#### 🔹 SVM (`LinearSVC` + TF-IDF)")
+                st.metric("Hasil Prediksi", pred_svm)
+                st.caption(f"Waktu komputasi: **{ms_svm:.2f} ms** | Input: `{cls_single[0]}`")
+            with c2:
+                st.markdown("#### 🔸 Fine-Tuned `IndoBERT`")
+                st.metric("Hasil Prediksi", f"{pred_bert} ({conf_bert:.1f}%)")
+                st.caption(f"Waktu komputasi: **{ms_bert:.2f} ms** | Input: `{bert_clean}`")
 
-                st.session_state["hasil_analisis"] = {
-                    "df_valid": df_valid,
-                    "kolom_teks": kolom_teks,
-                    "kolom_tanggal": kolom_tanggal,
-                    "ai_summary": None,
-                    "elapsed_sec": elapsed_sec,
-                }
+# --- TAB 1: ANALISIS BATCH CSV ---
+with tab_csv:
+    uploaded_file = st.file_uploader("Unggah file CSV Ulasan", type=["csv"])
 
-    # ==========================================
-    # 5. BUSINESS REPORTING (PERSISTEN VIA SESSION STATE)
-    # ==========================================
-    if "hasil_analisis" in st.session_state:
-        hasil = st.session_state["hasil_analisis"]
-        df_valid = hasil["df_valid"]
-        kolom_teks_aktif = hasil["kolom_teks"]
-        kolom_tanggal_aktif = hasil["kolom_tanggal"]
-        elapsed_sec = hasil.get("elapsed_sec")
+    if uploaded_file is not None:
+        df = read_uploaded_csv(uploaded_file)
+        st.success(f"File berhasil diunggah! Total data: **{len(df):,}** baris.")
 
-        st.divider()
-        st.subheader("Ringkasan Hasil Analisis Sentimen")
-        if elapsed_sec is not None:
-            st.caption(f"Selesai memproses {len(df_valid):,} ulasan valid dalam {elapsed_sec:.2f} detik.")
+        with st.expander("Pratinjau Data (5 Baris Pertama)", expanded=False):
+            st.dataframe(df.head(), use_container_width=True)
 
-        total_valid = len(df_valid)
-        counts = df_valid["Prediksi_Sentimen"].value_counts()
-        jml_pos = int(counts.get("Positif", 0))
-        jml_net = int(counts.get("Netral", 0))
-        jml_neg = int(counts.get("Negatif", 0))
+        default_text_idx, default_date_idx = detect_default_columns(df.columns)
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Total Ulasan Valid", f"{total_valid:,}")
-        m2.metric("Positif", f"{jml_pos:,}")
-        m3.metric("Netral", f"{jml_net:,}")
-        m4.metric("Negatif", f"{jml_neg:,}")
-
-        st.write("")
-        color_map = {"Positif": "#66b3ff", "Negatif": "#ff9999", "Netral": "#ffcc99"}
-        col1, col2 = st.columns(2)
-
-        with col1:
-            sentimen_count = df_valid["Prediksi_Sentimen"].value_counts()
-            colors = [color_map.get(x, "#cccccc") for x in sentimen_count.index]
-
-            fig1, ax1 = plt.subplots(figsize=(6, 5))
-            ax1.pie(
-                sentimen_count,
-                autopct="%1.1f%%",
-                pctdistance=0.8,
-                colors=colors,
-                startangle=90,
-                wedgeprops=dict(width=0.4, edgecolor="white", linewidth=2),
-                textprops={"fontsize": 9, "fontweight": "bold"},
+        col_m, col_k1, col_k2 = st.columns([1.2, 1, 1])
+        with col_m:
+            model_pilihan = st.radio(
+                "Pilih Model Klasifikasi:",
+                ["SVM (LinearSVC)", "IndoBERT (Hugging Face)"],
+                horizontal=True,
             )
-            ax1.set_title("Proporsi Sentimen Pelanggan", fontsize=12, fontweight="bold")
-            ax1.legend(sentimen_count.index, loc="center", bbox_to_anchor=(0.5, -0.08), ncol=3, frameon=False)
+        with col_k1:
+            kolom_teks = st.selectbox("Kolom teks ulasan (Wajib):", df.columns, index=default_text_idx)
+        with col_k2:
+            opsi_tanggal = ["-- Tidak Ada / Lewati --"] + list(df.columns)
+            kolom_tanggal = st.selectbox("Kolom tanggal (Opsional):", opsi_tanggal, index=default_date_idx)
 
-            fig1.tight_layout()
-            st.pyplot(fig1, use_container_width=True)
-            plt.close(fig1)
+        batas_baris = len(df)
+        if model_pilihan == "IndoBERT (Hugging Face)" and len(df) > 200:
+            batas_baris = st.slider(
+                "Batas maksimal baris untuk IndoBERT (disarankan 100–300 baris di server CPU agar cepat):",
+                min_value=50,
+                max_value=min(len(df), 1000),
+                value=min(len(df), 200),
+                step=50,
+            )
 
-        df_negatif = df_valid[df_valid["Prediksi_Sentimen"] == "Negatif"].copy()
-        with col2:
-            if not df_negatif.empty:
-                teks_negatif = " ".join(df_negatif["teks_klasifikasi"].astype(str))
-                kata_negatif_bersih = [
-                    kata.lower()
-                    for kata in teks_negatif.split()
-                    if kata.lower() not in stopwords_visual and len(kata) > 2
-                ]
+        if st.button("Mulai Analisis", type="primary"):
+            with st.spinner(f"Memproses ulasan menggunakan {model_pilihan}..."):
+                start_time = time.perf_counter()
+                df_proc = df.head(batas_baris).copy()
+                raw_series = df_proc[kolom_teks].fillna("").astype(str)
 
-                if kata_negatif_bersih:
-                    hitung_kata = Counter(kata_negatif_bersih)
-                    df_keluhan = pd.DataFrame(hitung_kata.most_common(10), columns=["Kata Kunci", "Frekuensi"])
+                unique_texts = raw_series.unique().tolist()
+                u_cls, u_sum = preprocess_batch_fast(unique_texts)
+                map_cls = dict(zip(unique_texts, u_cls))
+                map_sum = dict(zip(unique_texts, u_sum))
 
-                    fig2, ax2 = plt.subplots(figsize=(6, 5))
-                    sns.barplot(
-                        x="Frekuensi",
-                        y="Kata Kunci",
-                        hue="Kata Kunci",
-                        data=df_keluhan,
-                        palette="Reds_r",
-                        legend=False,
-                        ax=ax2,
-                    )
-                    ax2.set_title("Top 10 Fokus Keluhan Utama", fontsize=12, fontweight="bold")
-                    ax2.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
-                    sns.despine(ax=ax2)
-
-                    fig2.tight_layout()
-                    st.pyplot(fig2, use_container_width=True)
-                    plt.close(fig2)
+                if model_pilihan == "SVM (LinearSVC)":
+                    valid_unique = [(t, c) for t, c in zip(unique_texts, u_cls) if c.strip() != ""]
+                    if valid_unique:
+                        u_raw_v, u_cls_v = zip(*valid_unique)
+                        u_preds = svm_model.predict(tfidf.transform(list(u_cls_v)))
+                        map_pred = dict(zip(u_raw_v, u_preds))
+                    else:
+                        map_pred = {}
                 else:
-                    st.info("Tidak cukup kata kunci keluhan untuk ditampilkan.")
-            else:
-                st.info("Tidak ada keluhan signifikan terdeteksi.")
+                    u_bert = [clean_for_indobert(t) for t in unique_texts]
+                    valid_unique = [(t, b) for t, b in zip(unique_texts, u_bert) if b != ""]
+                    if valid_unique:
+                        u_raw_v, u_bert_v = zip(*valid_unique)
+                        u_preds, _ = predict_indobert_batch(list(u_bert_v), batch_size=32)
+                        map_pred = dict(zip(u_raw_v, u_preds))
+                    else:
+                        map_pred = {}
 
-        if kolom_tanggal_aktif != "-- Tidak Ada / Lewati --":
+                if not map_pred:
+                    st.warning("Tidak ditemukan teks ulasan valid setelah pembersihan.")
+                    st.session_state.pop("hasil_analisis", None)
+                else:
+                    df_proc["teks_klasifikasi"] = raw_series.map(map_cls)
+                    df_proc["teks_summarization"] = raw_series.map(map_sum)
+                    df_proc["Prediksi_Sentimen"] = raw_series.map(map_pred)
+
+                    df_valid = df_proc[df_proc["Prediksi_Sentimen"].notna()].copy()
+                    st.session_state["hasil_analisis"] = {
+                        "df_valid": df_valid,
+                        "kolom_teks": kolom_teks,
+                        "kolom_tanggal": kolom_tanggal,
+                        "model_used": model_pilihan,
+                        "ai_summary": None,
+                        "elapsed_sec": time.perf_counter() - start_time,
+                    }
+
+        # ==========================================
+        # 5. VISUALISASI & AI SUMMARIZATION
+        # ==========================================
+        if "hasil_analisis" in st.session_state:
+            hasil = st.session_state["hasil_analisis"]
+            df_valid = hasil["df_valid"]
+            kolom_teks_aktif = hasil["kolom_teks"]
+            kolom_tanggal_aktif = hasil["kolom_tanggal"]
+
             st.divider()
-            st.subheader("Tren Sentimen Ulasan per Bulan")
+            st.subheader(f"Ringkasan Hasil Analisis ({hasil['model_used']})")
+            st.caption(
+                f"Selesai memproses **{len(df_valid):,}** ulasan valid dalam **{hasil['elapsed_sec']:.2f} detik**."
+            )
 
-            df_ts = df_valid.copy()
-            df_ts["_tanggal_parsed"] = pd.to_datetime(df_ts[kolom_tanggal_aktif], errors="coerce")
-            df_ts = df_ts.dropna(subset=["_tanggal_parsed"])
+            counts = df_valid["Prediksi_Sentimen"].value_counts()
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Total Ulasan Valid", f"{len(df_valid):,}")
+            m2.metric("Positif", f"{int(counts.get('Positif', 0)):,}")
+            m3.metric("Netral", f"{int(counts.get('Netral', 0)):,}")
+            m4.metric("Negatif", f"{int(counts.get('Negatif', 0)):,}")
 
-            if not df_ts.empty:
-                df_ts["Bulan"] = df_ts["_tanggal_parsed"].dt.to_period("M").astype(str)
-                tren_bulanan = (
-                    df_ts.groupby(["Bulan", "Prediksi_Sentimen"])
-                    .size()
-                    .unstack(fill_value=0)
-                    .sort_index()
+            st.write("")
+            color_map = {"Positif": "#66b3ff", "Negatif": "#ff9999", "Netral": "#ffcc99"}
+            col1, col2 = st.columns(2)
+
+            with col1:
+                colors = [color_map.get(x, "#cccccc") for x in counts.index]
+                fig1, ax1 = plt.subplots(figsize=(6, 5))
+                ax1.pie(
+                    counts,
+                    autopct="%1.1f%%",
+                    pctdistance=0.8,
+                    colors=colors,
+                    startangle=90,
+                    wedgeprops=dict(width=0.4, edgecolor="white", linewidth=2),
+                    textprops={"fontsize": 9, "fontweight": "bold"},
                 )
+                ax1.set_title("Proporsi Sentimen Pelanggan", fontsize=12, fontweight="bold")
+                ax1.legend(counts.index, loc="center", bbox_to_anchor=(0.5, -0.08), ncol=3, frameon=False)
+                fig1.tight_layout()
+                st.pyplot(fig1, use_container_width=True)
+                plt.close(fig1)
 
-                fig_ts, ax_ts = plt.subplots(figsize=(12, 4.5))
-                line_color_map = {"Positif": "#3399ff", "Negatif": "#ff6666", "Netral": "#ffaa44"}
-
-                for sentimen in ["Positif", "Negatif", "Netral"]:
-                    if sentimen in tren_bulanan.columns:
-                        ax_ts.plot(
-                            tren_bulanan.index,
-                            tren_bulanan[sentimen],
-                            marker="o",
-                            linewidth=2.2,
-                            markersize=6,
-                            label=sentimen,
-                            color=line_color_map.get(sentimen, "#888888"),
+            df_negatif = df_valid[df_valid["Prediksi_Sentimen"] == "Negatif"].copy()
+            with col2:
+                if not df_negatif.empty:
+                    kata_neg = [
+                        w.lower()
+                        for w in " ".join(df_negatif["teks_klasifikasi"].astype(str)).split()
+                        if w.lower() not in stopwords_visual and len(w) > 2
+                    ]
+                    if kata_neg:
+                        df_keluhan = pd.DataFrame(Counter(kata_neg).most_common(10), columns=["Kata Kunci", "Frekuensi"])
+                        fig2, ax2 = plt.subplots(figsize=(6, 5))
+                        sns.barplot(
+                            x="Frekuensi", y="Kata Kunci", hue="Kata Kunci",
+                            data=df_keluhan, palette="Reds_r", legend=False, ax=ax2
                         )
+                        ax2.set_title("Top 10 Fokus Keluhan Utama", fontsize=12, fontweight="bold")
+                        ax2.xaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+                        sns.despine(ax=ax2)
+                        fig2.tight_layout()
+                        st.pyplot(fig2, use_container_width=True)
+                        plt.close(fig2)
+                    else:
+                        st.info("Tidak cukup kata kunci keluhan untuk ditampilkan.")
+                else:
+                    st.info("Tidak ada keluhan signifikan terdeteksi.")
 
-                ax_ts.set_title("Perkembangan Jumlah Ulasan Berdasarkan Sentimen (Bulanan)", fontsize=12, pad=12)
-                ax_ts.set_xlabel("Bulan")
-                ax_ts.set_ylabel("Jumlah Ulasan")
-                ax_ts.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
-                ax_ts.grid(axis="y", linestyle="--", alpha=0.4)
-                ax_ts.legend(title="Sentimen", frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1))
-                plt.setp(ax_ts.get_xticklabels(), rotation=45, ha="right")
-                sns.despine(ax=ax_ts)
+            if kolom_tanggal_aktif != "-- Tidak Ada / Lewati --":
+                st.divider()
+                st.subheader("Tren Sentimen Ulasan per Bulan")
+                df_ts = df_valid.copy()
+                df_ts["_tgl"] = pd.to_datetime(df_ts[kolom_tanggal_aktif], errors="coerce")
+                df_ts = df_ts.dropna(subset=["_tgl"])
 
-                fig_ts.tight_layout()
-                st.pyplot(fig_ts, use_container_width=True)
-                plt.close(fig_ts)
-            else:
-                st.warning(
-                    f"Kolom '{kolom_tanggal_aktif}' tidak mengandung format tanggal yang valid, "
-                    "sehingga grafik Time Series tidak dapat ditampilkan."
-                )
+                if not df_ts.empty:
+                    df_ts["Bulan"] = df_ts["_tgl"].dt.to_period("M").astype(str)
+                    tren = df_ts.groupby(["Bulan", "Prediksi_Sentimen"]).size().unstack(fill_value=0).sort_index()
 
-        st.divider()
-        st.subheader("Word Cloud Kata Kunci Ulasan")
+                    fig_ts, ax_ts = plt.subplots(figsize=(12, 4.5))
+                    line_colors = {"Positif": "#3399ff", "Negatif": "#ff6666", "Netral": "#ffaa44"}
+                    for s in ["Positif", "Negatif", "Netral"]:
+                        if s in tren.columns:
+                            ax_ts.plot(
+                                tren.index, tren[s], marker="o", linewidth=2.2,
+                                label=s, color=line_colors[s]
+                            )
+                    ax_ts.set_title("Perkembangan Jumlah Ulasan per Bulan", fontsize=12)
+                    ax_ts.set_ylabel("Jumlah Ulasan")
+                    ax_ts.yaxis.set_major_locator(ticker.MaxNLocator(integer=True))
+                    ax_ts.grid(axis="y", linestyle="--", alpha=0.4)
+                    ax_ts.legend(title="Sentimen", frameon=False, loc="upper left", bbox_to_anchor=(1.01, 1))
+                    plt.setp(ax_ts.get_xticklabels(), rotation=45, ha="right")
+                    sns.despine(ax=ax_ts)
+                    fig_ts.tight_layout()
+                    st.pyplot(fig_ts, use_container_width=True)
+                    plt.close(fig_ts)
+                else:
+                    st.warning(f"Kolom '{kolom_tanggal_aktif}' tidak memiliki format tanggal yang valid.")
 
-        col_wc1, col_wc2 = st.columns(2)
-
-        with col_wc1:
-            df_positif = df_valid[df_valid["Prediksi_Sentimen"] == "Positif"]
-            kata_positif = [
-                kata.lower()
-                for teks in df_positif["teks_klasifikasi"].astype(str)
-                for kata in teks.split()
-                if kata.lower() not in stopwords_visual and len(kata) > 2
-            ]
-            if kata_positif:
-                wc_pos = WordCloud(
-                    width=800,
-                    height=450,
-                    background_color="white",
-                    colormap="Blues",
-                    max_words=80,
-                    collocations=False,
-                ).generate(" ".join(kata_positif))
-
-                fig_wc1, ax_wc1 = plt.subplots(figsize=(6, 4))
-                ax_wc1.imshow(wc_pos, interpolation="bilinear")
-                ax_wc1.axis("off")
-                ax_wc1.set_title("Word Cloud Sentimen Positif", fontsize=11, pad=8)
-                fig_wc1.tight_layout()
-                st.pyplot(fig_wc1, use_container_width=True)
-                plt.close(fig_wc1)
-            else:
-                st.info("Tidak cukup kata untuk menampilkan Word Cloud Positif.")
-
-        with col_wc2:
-            kata_negatif_wc = [
-                kata.lower()
-                for teks in df_negatif["teks_klasifikasi"].astype(str)
-                for kata in teks.split()
-                if kata.lower() not in stopwords_visual and len(kata) > 2
-            ]
-            if kata_negatif_wc:
-                wc_neg = WordCloud(
-                    width=800,
-                    height=450,
-                    background_color="white",
-                    colormap="Reds",
-                    max_words=80,
-                    collocations=False,
-                ).generate(" ".join(kata_negatif_wc))
-
-                fig_wc2, ax_wc2 = plt.subplots(figsize=(6, 4))
-                ax_wc2.imshow(wc_neg, interpolation="bilinear")
-                ax_wc2.axis("off")
-                ax_wc2.set_title("Word Cloud Sentimen Negatif", fontsize=11, pad=8)
-                fig_wc2.tight_layout()
-                st.pyplot(fig_wc2, use_container_width=True)
-                plt.close(fig_wc2)
-            else:
-                st.info("Tidak cukup kata untuk menampilkan Word Cloud Negatif.")
-
-        if not df_negatif.empty:
             st.divider()
-            st.subheader("Rangkuman Keluhan Utama (AI Insight)")
+            st.subheader("Word Cloud Kata Kunci Ulasan")
+            col_wc1, col_wc2 = st.columns(2)
 
-            if gemini_client:
-                if hasil["ai_summary"] is None:
-                    with st.spinner("Gemini AI sedang membaca dan meringkas keluhan dari pelanggan..."):
-                        df_negatif["panjang_teks"] = df_negatif["teks_summarization"].str.len()
-                        keluhan_terpilih = df_negatif.sort_values(by="panjang_teks", ascending=False).head(50)
-                        teks_untuk_diringkas = ".\n".join(keluhan_terpilih["teks_summarization"].tolist())
+            for col_target, label_wc, cmap_wc in [
+                (col_wc1, "Positif", "Blues"),
+                (col_wc2, "Negatif", "Reds"),
+            ]:
+                with col_target:
+                    df_sub_wc = df_valid[df_valid["Prediksi_Sentimen"] == label_wc]
+                    kata_wc = [
+                        w.lower()
+                        for teks in df_sub_wc["teks_klasifikasi"].astype(str)
+                        for w in teks.split()
+                        if w.lower() not in stopwords_visual and len(w) > 2
+                    ]
+                    if kata_wc:
+                        wc = WordCloud(
+                            width=800, height=450, background_color="white",
+                            colormap=cmap_wc, max_words=80, collocations=False
+                        ).generate(" ".join(kata_wc))
+                        fig_wc, ax_wc = plt.subplots(figsize=(6, 4))
+                        ax_wc.imshow(wc, interpolation="bilinear")
+                        ax_wc.axis("off")
+                        ax_wc.set_title(f"Word Cloud Sentimen {label_wc}", fontsize=11)
+                        fig_wc.tight_layout()
+                        st.pyplot(fig_wc, use_container_width=True)
+                        plt.close(fig_wc)
+                    else:
+                        st.info(f"Tidak cukup kata untuk Word Cloud {label_wc}.")
 
-                        prompt = f"""
-                        Anda adalah analis bisnis. Baca kumpulan keluhan pengguna aplikasi berikut ini.
-                        Buatkan rangkuman eksekutif singkat (maksimal 3-4 kalimat) tentang masalah teknis 
-                        atau fitur utama yang paling dikeluhkan pengguna. Gunakan bahasa Indonesia yang profesional.
+            # Rangkuman Keluhan AI (Hybrid Sampling: 25 terpanjang + 35 acak)
+            if not df_negatif.empty:
+                st.divider()
+                st.subheader("Rangkuman Keluhan Utama (AI Insight)")
 
-                        Keluhan:
-                        {teks_untuk_diringkas}
-                        """
+                if gemini_client:
+                    if hasil["ai_summary"] is None:
+                        with st.spinner("Gemini AI sedang meringkas keluhan pengguna..."):
+                            df_neg_unik = df_negatif.drop_duplicates(subset=["teks_summarization"]).copy()
+                            df_neg_unik["panjang"] = df_neg_unik["teks_summarization"].str.len()
+                            top_25 = df_neg_unik.sort_values(by="panjang", ascending=False).head(25)
+                            sisa = df_neg_unik.drop(top_25.index)
+                            acak_35 = sisa.sample(n=min(35, len(sisa)), random_state=42)
+                            sampel_keluhan = pd.concat([top_25, acak_35])["teks_summarization"].tolist()
 
-                        max_retries = 3
-                        for attempt in range(max_retries):
-                            try:
-                                response = gemini_client.models.generate_content(
-                                    model="gemini-2.5-flash",
-                                    contents=prompt,
-                                )
-                                hasil["ai_summary"] = response.text
-                                break
-                            except Exception as e:
-                                if "503" in str(e) and attempt < max_retries - 1:
-                                    time.sleep(2)
-                                    continue
-                                else:
-                                    st.error(
-                                        f"Gagal menghasilkan ringkasan AI setelah {max_retries} percobaan. "
-                                        f"Server AI sedang sibuk. Pesan error: {e}"
+                            teks_input = "\n".join([f"- {t}" for t in sampel_keluhan])
+                            prompt = f"""Anda adalah analis pengalaman pengguna (UX) dan produk digital.
+Ringkas {len(sampel_keluhan)} sampel keluhan pengguna berikut secara objektif, padat, dan faktual.
+
+Aturan ketat:
+1. Tulis maksimal 3–4 kalimat dalam satu paragraf eksekutif berbahasa Indonesia formal.
+2. Sebutkan maksimal 3–4 masalah teknis atau fitur yang paling dominan dikeluhkan.
+3. Jangan menambahkan asumsi atau informasi di luar data ulasan yang diberikan.
+
+Daftar keluhan pengguna:
+{teks_input}"""
+
+                            for attempt in range(3):
+                                try:
+                                    res = gemini_client.models.generate_content(
+                                        model="gemini-2.5-flash",
+                                        contents=prompt,
+                                        config=types.GenerateContentConfig(temperature=0.2),
                                     )
+                                    hasil["ai_summary"] = res.text.strip()
                                     break
+                                except Exception as e:
+                                    if "503" in str(e) and attempt < 2:
+                                        time.sleep(2)
+                                    else:
+                                        st.error(f"Gagal menghasilkan ringkasan AI: {e}")
+                                        break
 
-                if hasil["ai_summary"]:
-                    st.info(hasil["ai_summary"])
-            else:
-                st.warning("Silakan konfigurasikan GEMINI_API_KEY di Streamlit Secrets untuk mengaktifkan fitur ini.")
+                    if hasil["ai_summary"]:
+                        st.info(hasil["ai_summary"])
+                else:
+                    st.warning("Konfigurasikan GEMINI_API_KEY di Streamlit Secrets untuk mengaktifkan fitur ini.")
 
-        st.divider()
-        st.subheader("Rincian Data Terprediksi")
-        kolom_tampil = [kolom_teks_aktif, "teks_klasifikasi", "teks_summarization", "Prediksi_Sentimen"]
-        if kolom_tanggal_aktif != "-- Tidak Ada / Lewati --" and kolom_tanggal_aktif != kolom_teks_aktif:
-            kolom_tampil.insert(0, kolom_tanggal_aktif)
+            st.divider()
+            st.subheader("Rincian Data Terprediksi")
+            kolom_tampil = [kolom_teks_aktif, "teks_klasifikasi", "teks_summarization", "Prediksi_Sentimen"]
+            if kolom_tanggal_aktif != "-- Tidak Ada / Lewati --" and kolom_tanggal_aktif != kolom_teks_aktif:
+                kolom_tampil.insert(0, kolom_tanggal_aktif)
 
-        st.dataframe(df_valid[kolom_tampil], use_container_width=True)
-
-        csv_data = df_valid.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="Unduh Hasil Lengkap Prediksi (CSV)",
-            data=csv_data,
-            file_name="hasil_prediksi_sentimen.csv",
-            mime="text/csv",
-        )
+            st.dataframe(df_valid[kolom_tampil], use_container_width=True)
+            st.download_button(
+                label="Unduh Hasil Lengkap Prediksi (CSV)",
+                data=df_valid.to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"hasil_prediksi_{hasil['model_used'].split()[0].lower()}.csv",
+                mime="text/csv",
+            )
