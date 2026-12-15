@@ -27,7 +27,7 @@ st.set_page_config(
 )
 
 st.title("Dashboard Analisis Sentimen Ulasan Produk Digital")
-st.write("Bandingkan performa klasifikasi **SVM (LinearSVC)** dan **IndoBERT**, serta ringkas keluhan pengguna secara otomatis.")
+st.write("Analisis data anda dengan klasifikasi **SVM (LinearSVC)** atau **IndoBERT**, serta ringkas keluhan pengguna secara otomatis.")
 
 HF_MODEL_ID = "Kazuree/indobert-sentiment-produk-digital"
 ID2LABEL = {0: "Positif", 1: "Netral", 2: "Negatif"}
@@ -271,12 +271,12 @@ def detect_default_columns(columns):
 # ==========================================
 # 4. NAVIGASI TAB: ANALISIS CSV & PERBANDINGAN LANGSUNG
 # ==========================================
-tab_csv, tab_compare = st.tabs(["📂 Analisis File CSV", "⚡ Uji Kalimat & Bandingkan Model"])
+tab_csv, tab_compare = st.tabs(["Analisis File CSV", "Uji Kalimat dan Bandingkan Model"])
 
 # --- TAB 2: UJI TEKS TUNGGAL (SVM vs INDOBERT) ---
 with tab_compare:
     st.subheader("Perbandingan Prediksi Real-Time: SVM vs. IndoBERT")
-    st.caption("Uji kalimat bernuansa negasi, konteks, atau sarkasme untuk melihat perbedaan kedua model secara langsung.")
+    st.caption("Uji kalimat yang mengandung negasi, konteks, atau sarkasme untuk melihat perbedaan kedua model secara langsung.")
 
     contoh_teks = st.text_area(
         "Masukkan teks ulasan pengguna:",
