@@ -275,11 +275,10 @@ tab_csv, tab_compare = st.tabs(["Analisis File CSV", "Uji Kalimat dan Bandingkan
 
 # --- TAB 2: UJI TEKS TUNGGAL (SVM vs INDOBERT) ---
 with tab_compare:
-    st.subheader("Perbandingan Prediksi Real-Time: SVM vs. IndoBERT")
-    st.caption("Uji kalimat yang mengandung negasi, konteks, atau sarkasme untuk melihat perbedaan kedua model secara langsung.")
+    st.subheader("Perbandingan Prediksi SVM vs. IndoBERT")
 
     contoh_teks = st.text_area(
-        "Masukkan teks ulasan pengguna:",
+        "Masukkan teks ulasan pengguna (mengandung negasi, konteks, atau sarkasme):",
         value="Aplikasinya sih bagus tampilannya, tapi pas mau transfer saldo malah error terus dan akun keblokir.",
         height=100,
     )
@@ -306,11 +305,11 @@ with tab_compare:
 
             c1, c2 = st.columns(2)
             with c1:
-                st.markdown("#### 🔹 SVM (`LinearSVC` + TF-IDF)")
+                st.markdown("#### SVM (LinearSVC + TF-IDF)")
                 st.metric("Hasil Prediksi", pred_svm)
                 st.caption(f"Waktu komputasi: **{ms_svm:.2f} ms** | Input: `{cls_single[0]}`")
             with c2:
-                st.markdown("#### 🔸 Fine-Tuned `IndoBERT`")
+                st.markdown("#### IndoBERT (Fine-Tuned)")
                 st.metric("Hasil Prediksi", f"{pred_bert} ({conf_bert:.1f}%)")
                 st.caption(f"Waktu komputasi: **{ms_bert:.2f} ms** | Input: `{bert_clean}`")
 
